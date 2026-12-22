@@ -11,7 +11,7 @@ from src.area_dialog import AreaDialog
 from src.catalog import ASFSession, Cancelled, check_cancel, load_provinces, search_area
 from src.config import DEFAULTS, read_settings, write_settings
 from src.downloads import (
-    InsufficientSpace, available, completed, estimate, fetch_dem, pending_jobs, size_text,
+    InsufficientSpace, SceneUnavailable, available, completed, estimate, fetch_dem, pending_jobs, size_text,
 )
 from src.mosaic import compose, existing_result, make_grid
 from src.products import PRODUCTS
@@ -135,7 +135,7 @@ class App:
 
         skip = ttk.Checkbutton(options, text="跳过已存在 DEM", variable=self.skip_existing)
         skip.grid(row=4, column=0, sticky="w", pady=(5, 0))
-        ttk.Label(options, text="勾选会复用已有瓦片和完整成果；取消勾选会重新下载并覆盖。").grid(
+        ttk.Label(options, text="勾选复用已有瓦片、可续跑进度及可用成果；取消勾选重新下载并覆盖。").grid(
             row=4, column=1, columnspan=5, sticky="w", pady=(5, 0),
         )
         self.controls.append(skip)
@@ -594,13 +594,14 @@ class App:
         def work():
             failed = []
             partial = []
+            unavailable = []
             with ASFSession() as session:
                 authenticated = False
                 for index, (plan, grid) in enumerate(plans):
                     check_cancel(self.stop)
 
                     def progress(current, count, name):
-                        self.emit("status", f"{plan.name} · 检查覆盖 {current + 1}/{count} · {name}")
+                        self.emit("status", f"{plan.name} · 处理候选景 {current + 1}/{count} · {name}")
                         self.emit("progress", 100 * (index + current / count) / len(plans))
 
                     def get_scene(scene):
@@ -618,12 +619,20 @@ class App:
                                 raise ValueError("Earthdata 登录失败，请检查网络、账号和数据授权。") from None
                             authenticated = True
                         self.emit("status", f"{plan.name} · 下载 {scene.name}")
-                        fetch_dem(scene, destination, session, self.stop, lambda *_: None)
+                        def retry(attempt, delay):
+                            self.emit("status", f"{plan.name} · {scene.name} · {delay} 秒后第 {attempt}/3 次尝试")
+
+                        try:
+                            fetch_dem(scene, destination, session, self.stop, lambda *_: None, retry)
+                        except SceneUnavailable as error:
+                            unavailable.append(f"{plan.name} · {scene.name}：{error}")
+                            raise
                         return destination
 
                     try:
                         output, coverage = compose(
-                            plan, root, grid, get_scene, self.stop, progress, clip_mosaic=clip_mosaic,
+                            plan, root, grid, get_scene, self.stop, progress,
+                            clip_mosaic=clip_mosaic, resume=skip_existing,
                         )
                     except (Cancelled, InsufficientSpace):
                         raise
@@ -639,12 +648,16 @@ class App:
                         if coverage < 1:
                             partial.append(f"{plan.name} {coverage:.4%}")
                     self.emit("progress", 100 * (index + 1) / len(plans))
-            if failed or partial:
+            if failed or partial or unavailable:
                 details = failed[:8] + [f"仍有 NoData：{item}" for item in partial[:8]]
+                if unavailable:
+                    details += [f"{len(unavailable)} 景网络下载失败；使用其他景继续拼接，请保留缓存后重试。"]
+                    details += unavailable[:8]
                 self.emit("warning", "拼接结果", "\n".join(details))
             output_label = "区域 DEM" if clip_mosaic else "区域景幅清单"
             self.emit("status", f"已输出 {len(plans) - len(failed)} 个{output_label} · "
-                      f"{len(skipped)} 个跳过 · {len(partial)} 个存在空洞 · {len(failed)} 个失败。")
+                      f"{len(skipped)} 个跳过 · {len(partial)} 个存在空洞 · "
+                      f"{len(unavailable)} 景下载失败 · {len(failed)} 个区域失败。")
 
         self.start(work)
 

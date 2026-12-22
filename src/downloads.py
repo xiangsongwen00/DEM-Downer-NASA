@@ -4,6 +4,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from rasterio.shutil import copy as copy_raster
+from requests.exceptions import ChunkedEncodingError, ConnectionError, HTTPError, SSLError, Timeout
 
 from src.catalog import check_cancel
 
@@ -15,6 +16,14 @@ TIFF_HEADERS = {b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"}
 
 
 class InsufficientSpace(Exception):
+    pass
+
+
+class SceneUnavailable(Exception):
+    pass
+
+
+class IncompleteDownload(Exception):
     pass
 
 
@@ -65,13 +74,33 @@ def estimate(jobs):
     return transfer, peak, missing_sizes
 
 
-def fetch_dem(scene, destination, session, stop, notify):
+def fetch_dem(scene, destination, session, stop, notify, retry_notice=None):
+    delays = (3, 10)
+    for attempt in range(len(delays) + 1):
+        try:
+            return fetch_once(scene, destination, session, stop, notify)
+        except (Timeout, ConnectionError, ChunkedEncodingError, IncompleteDownload, HTTPError) as error:
+            if isinstance(error, SSLError) or (
+                isinstance(error, HTTPError) and error.response.status_code not in {408, 429, 500, 502, 503, 504}
+            ):
+                raise
+            check_cancel(stop)
+            if attempt == len(delays):
+                raise SceneUnavailable(f"3 次下载尝试后仍失败：{error}") from error
+            delay = delays[attempt]
+            if retry_notice:
+                retry_notice(attempt + 2, delay)
+            stop.wait(delay)
+            check_cancel(stop)
+
+
+def fetch_once(scene, destination, session, stop, notify):
     check_cancel(stop)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".asf-", dir=destination.parent) as temp:
         archive = Path(temp) / "scene.zip"
         staging = Path(temp) / "dem.tif"
-        with session.get(scene.url, stream=True, timeout=(15, 45)) as response:
+        with session.get(scene.url, stream=True, timeout=(15, 90)) as response:
             response.raise_for_status()
             if "text/html" in response.headers.get("Content-Type", "").lower():
                 raise ValueError("数据服务返回了登录网页，请检查 Earthdata 数据授权。")
@@ -86,7 +115,7 @@ def fetch_dem(scene, destination, session, stop, notify):
                     received += len(chunk)
                     notify(received, length or scene.zip_bytes)
             if length and received != length:
-                raise ValueError("ZIP 下载大小与服务器响应不符。")
+                raise IncompleteDownload("ZIP 下载未传输完整。")
 
         check_cancel(stop)
         is_hgt = bool(scene.product.collection)
