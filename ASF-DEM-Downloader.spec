@@ -8,6 +8,8 @@ datas += collect_data_files('asf_search')
 datas += copy_metadata('asf_search')
 datas += collect_data_files('rasterio')
 datas, binaries = collect_delvewheel_libs_directory('rasterio', datas=datas)
+datas += collect_data_files('pyogrio')
+datas, binaries = collect_delvewheel_libs_directory('pyogrio', datas=datas, binaries=binaries)
 
 
 a = Analysis(
@@ -15,7 +17,10 @@ a = Analysis(
     pathex=[],
     binaries=binaries,
     datas=datas,
-    hiddenimports=collect_submodules('rasterio', filter=lambda name: not name.startswith('rasterio.rio')),
+    hiddenimports=(
+        collect_submodules('rasterio', filter=lambda name: not name.startswith('rasterio.rio'))
+        + collect_submodules('pyogrio', filter=lambda name: not name.startswith('pyogrio.tests'))
+    ),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

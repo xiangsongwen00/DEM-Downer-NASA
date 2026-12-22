@@ -119,7 +119,7 @@ def fill_candidate(dataset, grid, geometry, get_scene, stop):
 
 
 def output_path(plan, root):
-    return root / plan.province / f"{plan.product.code}_DEM.tif"
+    return plan.directory(root) / f"{plan.product.code}_DEM.tif"
 
 
 def existing_result(plan, root):
@@ -138,7 +138,7 @@ def existing_result(plan, root):
 
 
 def compose(plan, root, grid, get_scene, stop, progress, clip_mosaic=True):
-    folder = root / plan.province
+    folder = plan.directory(root)
     folder.mkdir(parents=True, exist_ok=True)
     output = output_path(plan, root)
     used = []
@@ -152,7 +152,7 @@ def compose(plan, root, grid, get_scene, stop, progress, clip_mosaic=True):
             BIGTIFF="YES", SPARSE_OK="TRUE",
         ) as dataset:
             total = valid = 0
-            progress(0, len(plan.candidates), "计算省界网格")
+            progress(0, len(plan.candidates), "计算裁剪范围网格")
             for window in windows_for(grid, grid.boundary):
                 check_cancel(stop)
                 total += np.count_nonzero(mask_for(dataset, window, grid.boundary))
@@ -173,7 +173,7 @@ def compose(plan, root, grid, get_scene, stop, progress, clip_mosaic=True):
                                 selection="newest-valid-first" if not plan.product.collection else plan.period)
         check_cancel(stop)
         if not valid:
-            raise ValueError(f"{plan.province} 未得到有效 DEM 像元。")
+            raise ValueError(f"{plan.name} 未得到有效 DEM 像元。")
         partial = "_partial" if valid < total else ""
         if clip_mosaic:
             output = output.with_stem(f"{output.stem}{partial}")

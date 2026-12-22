@@ -47,7 +47,7 @@ def completed(path):
 
 def pending_jobs(plans, root, skip_existing=True):
     jobs = (
-        (scene, scene.output(root, plan.province))
+        (scene, scene.output(plan.directory(root)))
         for plan in plans for scene in plan.scenes
     )
     return [

@@ -7,13 +7,15 @@ from tkinter import filedialog, messagebox, ttk
 
 from requests import HTTPError
 
-from src.catalog import ASFSession, Cancelled, check_cancel, load_provinces, search_province
+from src.area_dialog import AreaDialog
+from src.catalog import ASFSession, Cancelled, check_cancel, load_provinces, search_area
 from src.config import DEFAULTS, read_settings, write_settings
 from src.downloads import (
     InsufficientSpace, available, completed, estimate, fetch_dem, pending_jobs, size_text,
 )
 from src.mosaic import compose, existing_result, make_grid
 from src.products import PRODUCTS
+from src.vector import load_custom_area
 
 
 RESOURCES = Path(__file__).resolve().parents[1]
@@ -39,6 +41,9 @@ class App:
         self.results = {}
         self.plan_selection = ()
         self.provinces = []
+        self.areas = []
+        self.vector_source = None
+        self.custom_mode = False
         self.closing = False
         self.boundary = tk.StringVar()
         self.output = tk.StringVar()
@@ -48,7 +53,7 @@ class App:
         self.skip_existing = tk.BooleanVar(value=True)
         self.clip_mosaic = tk.BooleanVar(value=True)
         self.summary = tk.StringVar()
-        self.status = tk.StringVar(value="选择产品和省份后查询覆盖范围")
+        self.status = tk.StringVar(value="选择产品和下载范围后查询覆盖")
         self.space = tk.StringVar(value="查询完成后显示磁盘空间预估")
         self.images = self.load_images()
         self.make_widgets()
@@ -134,18 +139,24 @@ class App:
             row=4, column=1, columnspan=5, sticky="w", pady=(5, 0),
         )
         self.controls.append(skip)
-        mosaic = ttk.Checkbutton(options, text="按省界镶嵌裁剪", variable=self.clip_mosaic)
+        mosaic = ttk.Checkbutton(options, text="按所选范围镶嵌裁剪", variable=self.clip_mosaic)
         mosaic.grid(row=5, column=0, sticky="w", pady=(5, 0))
-        ttk.Label(options, text="勾选输出省级 DEM；取消勾选保留原始景幅或瓦片和优先顺序清单。").grid(
+        ttk.Label(options, text="勾选输出裁剪后的 DEM；取消勾选保留原始景幅或瓦片和优先顺序清单。").grid(
             row=5, column=1, columnspan=5, sticky="w", pady=(5, 0),
         )
         self.controls.append(mosaic)
 
         content = ttk.Frame(body)
         content.pack(fill="both", expand=True, pady=10)
-        left = ttk.LabelFrame(content, text="省份（点击勾选，可多选）", padding=8)
-        left.pack(side="left", fill="y", padx=(0, 10))
-        selections = ttk.Frame(left)
+        self.range_panel = ttk.LabelFrame(content, text="下载范围", padding=8)
+        self.range_panel.pack(side="left", fill="y", padx=(0, 10))
+        modes = ttk.Frame(self.range_panel)
+        modes.pack(fill="x", pady=(0, 5))
+        for label, action in (("省级区划", self.use_provinces), ("导入矢量", self.import_vector)):
+            button = ttk.Button(modes, text=label, command=action)
+            button.pack(side="left", padx=(0, 4))
+            self.controls.append(button)
+        selections = ttk.Frame(self.range_panel)
         selections.pack(fill="x", pady=(0, 5))
         for label, mode in (("川渝", "priority"), ("全选", "all"), ("清空", "none")):
             button = ttk.Button(
@@ -154,9 +165,9 @@ class App:
             )
             button.pack(side="left", padx=(0, 4))
             self.controls.append(button)
-        self.listbox = tk.Listbox(left, selectmode="multiple", exportselection=False, width=22)
+        self.listbox = tk.Listbox(self.range_panel, selectmode="multiple", exportselection=False, width=22)
         self.listbox.bind("<<ListboxSelect>>", lambda _: self.update_actions())
-        self.scrollable(left, self.listbox)
+        self.scrollable(self.range_panel, self.listbox)
         self.controls.append(self.listbox)
 
         right = ttk.LabelFrame(content, text="覆盖与下载计划", padding=8)
@@ -164,7 +175,7 @@ class App:
         self.table = ttk.Treeview(right, columns=("year", "count", "coverage", "transfer"), height=8)
         self.table.bind("<Double-1>", lambda _: self.show_detail())
         for key, title, width in (
-            ("#0", "省份", 125), ("year", "采集年 / 版本", 95), ("count", "预计文件", 68),
+            ("#0", "区域", 125), ("year", "采集年 / 版本", 95), ("count", "预计文件", 68),
             ("coverage", "覆盖预估", 92), ("transfer", "ZIP 预计流量", 110),
         ):
             self.table.heading(key, text=title)
@@ -201,17 +212,45 @@ class App:
             self.update_actions()
             return False
         self.provinces = provinces
-        self.listbox.delete(0, "end")
-        for province in provinces:
-            self.listbox.insert("end", province.name)
-        self.clear_plan()
-        self.select("priority")
+        if not self.custom_mode:
+            self.use_provinces()
         return True
+
+    def show_areas(self, areas, selection):
+        self.areas = areas
+        saved_state = self.listbox.cget("state")
+        self.listbox.configure(state="normal")
+        self.listbox.delete(0, "end")
+        for area in areas:
+            self.listbox.insert("end", area.name)
+        self.select(selection)
+        self.listbox.configure(state=saved_state)
+        self.clear_plan()
+        self.update_actions()
+
+    def use_provinces(self):
+        self.custom_mode = False
+        self.range_panel.configure(text="下载范围 · 省级区划")
+        self.show_areas(self.provinces, "priority")
+
+    def import_vector(self):
+        AreaDialog(self.root, self.vector_source, self.confirm_vector)
+
+    def confirm_vector(self, path, layers, name):
+        def work():
+            self.emit("status", "正在合并所选面图层…")
+            area = load_custom_area(path, layers, name, self.stop)
+            self.emit("custom_area", area, path, len(layers))
+
+        self.start(work)
 
     def select(self, mode):
         self.listbox.selection_clear(0, "end")
-        for index, province in enumerate(self.provinces):
-            if mode == "all" or (mode == "priority" and province.name in {"四川省", "重庆市"}):
+        if mode == "priority" and self.custom_mode:
+            self.use_provinces()
+            return
+        for index, area in enumerate(self.areas):
+            if mode == "all" or (mode == "priority" and area.name in {"四川省", "重庆市"}):
                 self.listbox.selection_set(index)
         self.update_actions()
 
@@ -407,7 +446,7 @@ class App:
     def show_detail(self):
         selection = self.table.selection()
         if not selection:
-            self.status.set("在结果表中选择一个省份查看详情。")
+            self.status.set("在结果表中选择一个区域查看详情。")
             return
         row = selection[0]
         if row in self.query_errors:
@@ -415,14 +454,14 @@ class App:
             messagebox.showwarning(f"{province}查询失败", detail, parent=self.root)
             return
         plan = self.plan_rows[row]
-        actual = self.results.get(plan.province)
+        actual = self.results.get(plan.name)
         message = (f"{plan.product.label} · {plan.period}\n"
                    f"景幅覆盖约 {plan.coverage:.2%}，首轮预计 {len(plan.scenes)} 个文件，"
                    f"共 {len(plan.candidates)} 个目录候选。")
         if actual:
             output, coverage = actual
             message += f"\n\n有效像元覆盖 {coverage:.4%}\n{output}"
-        messagebox.showinfo(f"{plan.province}覆盖详情", message, parent=self.root)
+        messagebox.showinfo(f"{plan.name}覆盖详情", message, parent=self.root)
 
     def update_actions(self):
         selection = self.listbox.curselection()
@@ -486,7 +525,7 @@ class App:
 
     def query(self):
         selection = self.listbox.curselection()
-        provinces = [self.provinces[index] for index in selection]
+        areas = [self.areas[index] for index in selection]
         self.clear_plan()
         self.plan_selection = selection
         product = self.product
@@ -494,22 +533,22 @@ class App:
         def work():
             failures = 0
             with ASFSession() as session:
-                for index, province in enumerate(provinces, 1):
+                for index, area in enumerate(areas, 1):
                     check_cancel(self.stop)
-                    self.emit("status", f"查询 {province.name}（{index}/{len(provinces)}）…")
+                    self.emit("status", f"查询 {area.name}（{index}/{len(areas)}）…")
                     try:
-                        plan = search_province(province, self.stop, session, product)
+                        plan = search_area(area, self.stop, session, product)
                     except Cancelled:
                         raise
                     except Exception as error:
                         failures += 1
-                        self.emit("query_error", province.name, str(error))
+                        self.emit("query_error", area.name, str(error))
                     else:
                         self.emit("plan", plan)
-                    self.emit("progress", 100 * index / len(provinces))
-            usable = len(provinces) - failures
+                    self.emit("progress", 100 * index / len(areas))
+            usable = len(areas) - failures
             detail = " 双击失败行查看原因。" if failures else ""
-            self.emit("status", f"查询结束。成功 {usable} 个省级行政区，失败 {failures} 个。{detail}")
+            self.emit("status", f"查询结束。成功 {usable} 个区域，失败 {failures} 个。{detail}")
 
         self.start(work)
 
@@ -529,7 +568,7 @@ class App:
             messagebox.showerror("输出目录不可用", str(error), parent=self.root)
             return
         for plan, result in skipped:
-            self.emit("result", plan.province, *result)
+            self.emit("result", plan.name, *result)
         if not plans:
             self.status.set(f"已跳过 {len(skipped)} 个现有拼接成果。")
             return
@@ -561,12 +600,12 @@ class App:
                     check_cancel(self.stop)
 
                     def progress(current, count, name):
-                        self.emit("status", f"{plan.province} · 检查覆盖 {current + 1}/{count} · {name}")
+                        self.emit("status", f"{plan.name} · 检查覆盖 {current + 1}/{count} · {name}")
                         self.emit("progress", 100 * (index + current / count) / len(plans))
 
                     def get_scene(scene):
                         nonlocal authenticated
-                        destination = scene.output(root, plan.province)
+                        destination = scene.output(plan.directory(root))
                         if skip_existing and completed(destination):
                             return destination
                         if not authenticated:
@@ -578,7 +617,7 @@ class App:
                             except Exception:
                                 raise ValueError("Earthdata 登录失败，请检查网络、账号和数据授权。") from None
                             authenticated = True
-                        self.emit("status", f"{plan.province} · 下载 {scene.name}")
+                        self.emit("status", f"{plan.name} · 下载 {scene.name}")
                         fetch_dem(scene, destination, session, self.stop, lambda *_: None)
                         return destination
 
@@ -592,18 +631,18 @@ class App:
                         code = error.response.status_code
                         if code in (401, 403):
                             raise ValueError(f"数据服务拒绝下载（HTTP {code}），请在 Earthdata 中确认产品访问授权。") from None
-                        failed.append(f"{plan.province}：HTTP {code}")
+                        failed.append(f"{plan.name}：HTTP {code}")
                     except Exception as error:
-                        failed.append(f"{plan.province}：{error}")
+                        failed.append(f"{plan.name}：{error}")
                     else:
-                        self.emit("result", plan.province, output, coverage)
+                        self.emit("result", plan.name, output, coverage)
                         if coverage < 1:
-                            partial.append(f"{plan.province} {coverage:.4%}")
+                            partial.append(f"{plan.name} {coverage:.4%}")
                     self.emit("progress", 100 * (index + 1) / len(plans))
             if failed or partial:
                 details = failed[:8] + [f"仍有 NoData：{item}" for item in partial[:8]]
                 self.emit("warning", "拼接结果", "\n".join(details))
-            output_label = "省级 DEM" if clip_mosaic else "省份的景幅清单"
+            output_label = "区域 DEM" if clip_mosaic else "区域景幅清单"
             self.emit("status", f"已输出 {len(plans) - len(failed)} 个{output_label} · "
                       f"{len(skipped)} 个跳过 · {len(partial)} 个存在空洞 · {len(failed)} 个失败。")
 
@@ -640,11 +679,17 @@ class App:
                 self.status.set(values[0])
             elif event == "progress":
                 self.progress.configure(value=values[0])
+            elif event == "custom_area":
+                area, self.vector_source, count = values
+                self.custom_mode = True
+                self.range_panel.configure(text="下载范围 · 自定义区域")
+                self.show_areas([area], "all")
+                self.status.set(f"已合并 {count} 个面图层为「{area.name}」，可查询覆盖。")
             elif event == "plan":
                 plan = values[0]
                 self.plans.append(plan)
                 transfer, _, missing = estimate([(scene, None) for scene in plan.scenes])
-                row = self.table.insert("", "end", text=plan.province, values=(
+                row = self.table.insert("", "end", text=plan.name, values=(
                     plan.period, len(plan.scenes), f"{plan.coverage:.2%}",
                     size_text(transfer) + (" *" if missing else ""),
                 ))
@@ -653,7 +698,7 @@ class App:
                 province, output, coverage = values
                 self.results[province] = output, coverage
                 for row, plan in self.plan_rows.items():
-                    if plan.province == province:
+                    if plan.name == province:
                         self.table.set(row, "coverage", f"实测 {coverage:.4%}")
                         break
             elif event == "query_error":

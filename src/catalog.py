@@ -14,9 +14,10 @@ from src.products import PRODUCTS, Product
 
 
 @dataclass(frozen=True)
-class Province:
+class Area:
     name: str
     geometry: object
+    subdirectory: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,9 @@ class Scene:
     zip_bytes: int
     product: Product = PRODUCTS[0]
 
-    def output(self, root, province):
+    def output(self, directory):
         folder = self.product.code if self.product.collection else str(self.acquired.year)
-        return root / province / folder / f"{self.name}.dem.tif"
+        return directory / folder / f"{self.name}.dem.tif"
 
 
 @dataclass(frozen=True)
@@ -40,12 +41,16 @@ class Candidate:
 
 @dataclass(frozen=True)
 class Plan:
-    province: str
+    name: str
     scenes: tuple[Scene, ...]
     coverage: float
     geometry: object
     candidates: tuple[Candidate, ...]
     product: Product
+    subdirectory: Path | None = None
+
+    def directory(self, root):
+        return root / (self.subdirectory or self.name)
 
     @property
     def period(self):
@@ -104,7 +109,7 @@ def load_provinces(path):
 
     priority = {"四川省": 0, "重庆市": 1}
     result = [
-        Province(name, unary_union(provinces[name]))
+        Area(name, unary_union(provinces[name]))
         for name in sorted(provinces, key=lambda name: (priority.get(name, 2), name))
     ]
     if not result or any(province.geometry.area <= 0 for province in result):
@@ -179,8 +184,8 @@ def land_catalog(boundary, product, stop, session):
         headers["CMR-Search-After"] = cursor
 
 
-def search_province(province, stop, session, product=PRODUCTS[0]):
-    boundary = province.geometry
+def search_area(area, stop, session, product=PRODUCTS[0]):
+    boundary = area.geometry
     prepare(boundary)
     source = land_catalog(boundary, product, stop, session) if product.collection else rtc_catalog(
         boundary, stop, session
@@ -207,4 +212,5 @@ def search_province(province, stop, session, product=PRODUCTS[0]):
                 selected.append(candidate.scene)
                 remaining = uncovered
     coverage = 1 - remaining.area / boundary.area
-    return Plan(province.name, tuple(selected), max(0, min(1.0, coverage)), boundary, candidates, product)
+    return Plan(area.name, tuple(selected), max(0, min(1.0, coverage)),
+                boundary, candidates, product, area.subdirectory)
